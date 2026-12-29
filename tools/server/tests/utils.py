@@ -145,6 +145,7 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    cache_match_text: bool = False
     cache_disk: str | None = None
     cache_disk_max_size: int | None = None
     cache_disk_min_tokens: int | None = None
@@ -355,6 +356,8 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.cache_match_text:
+            server_args.append("--cache-match-text")
         if self.cache_disk is not None:
             server_args.extend(["--cache-disk", self.cache_disk])
         if self.cache_disk_max_size is not None:

@@ -280,6 +280,22 @@ public:
     server_tokens clone() const;
 };
 
+// how far a tokenized text prompt has the same text as the cached tokens
+struct server_text_match {
+    size_t n_same   = 0; // tokens with the same ids
+    size_t n_cached = 0; // cached tokens with the same text, >= n_same
+    size_t n_input  = 0; // the input tokens that they replace
+
+    // the cached tokens end inside of an input token: the input text from there to the next special token, tokenized again
+    llama_tokens tail;
+};
+
+// special tokens and media chunks only match by id, never by their text
+server_text_match server_match_text(const llama_vocab * vocab, const server_tokens & cached, const server_tokens & input);
+
+// the input with its matched start replaced by the cached tokens
+server_tokens server_apply_text_match(const server_text_match & match, const server_tokens & cached, const server_tokens & input);
+
 
 //
 // tokenizer and input processing utils

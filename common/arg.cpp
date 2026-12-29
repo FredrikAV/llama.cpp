@@ -4060,6 +4060,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CHAT_INPUT_SPECIAL"));
     add_opt(common_arg(
+        {"--cache-match-text"},
+        {"--no-cache-match-text"},
+        "experimental: match text prompts with the cached prompts by text, and keep the cached token ids where the text is the same (default: disabled)\n"
+        "a generated reply can use other token ids than the tokenizer gives for its text, without this it is processed again in the next turn\n"
+        "prompts given as token ids are not changed",
+        [](common_params & params, bool value) {
+            params.cache_match_text = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_MATCH_TEXT"));
+    add_opt(common_arg(
         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),
         [](common_params & params, const std::string & value) {
