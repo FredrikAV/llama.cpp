@@ -914,6 +914,153 @@ server_tokens::prompt_hash server_tokens::get_hash() const {
     return hash_sha256(buf.data(), buf.size());
 }
 
+// the text of a token, empty if it can only match by id
+static std::string get_match_text(const llama_vocab * vocab, llama_token token) {
+    if (token == LLAMA_TOKEN_NULL) {
+        return "";
+    }
+    const auto attr = llama_vocab_get_attr(vocab, token);
+    if ((attr & (LLAMA_TOKEN_ATTR_NORMAL | LLAMA_TOKEN_ATTR_BYTE)) == 0) {
+        return "";
+    }
+    return common_token_to_piece(vocab, token, true);
+}
+
+server_text_match server_match_text(const llama_vocab * vocab, const server_tokens & cached, const server_tokens & input) {
+    server_text_match res;
+
+    size_t i = 0;
+    size_t j = 0;
+    bool same_ids = true;
+
+    while (i < cached.size() && j < input.size()) {
+        if (cached[i] == input[j]) {
+            size_t n = 1;
+            if (cached[i] == LLAMA_TOKEN_NULL) {
+                const auto * a = cached.find_chunk(i).get();
+                const auto * b = input .find_chunk(j).get();
+                n = mtmd_input_chunk_get_n_tokens(a);
+                if (n != mtmd_input_chunk_get_n_tokens(b) || std::strcmp(mtmd_input_chunk_get_id(a), mtmd_input_chunk_get_id(b)) != 0) {
+                    break;
+                }
+            }
+            i += n;
+            j += n;
+            if (same_ids) {
+                res.n_same = i;
+            }
+            continue;
+        }
+        same_ids = false;
+
+        // other ids: compare the text up to the next place where both sides have a token boundary
+        size_t i_cur = i;
+        size_t j_cur = j;
+        std::string a;
+        std::string b;
+        size_t pos_a = 0;
+        size_t pos_b = 0;
+        bool   match = true;
+        bool   ended = false;
+        do {
+            if (pos_b == b.size()) {
+                b     = j_cur < input.size() ? get_match_text(vocab, input[j_cur++]) : "";
+                pos_b = 0;
+                if (b.empty()) {
+                    match = false;
+                    break;
+                }
+            }
+            if (pos_a == a.size()) {
+                if (i_cur == cached.size()) {
+                    ended = true;
+                    break;
+                }
+                a     = get_match_text(vocab, cached[i_cur++]);
+                pos_a = 0;
+                if (a.empty()) {
+                    match = false;
+                    break;
+                }
+            }
+            const size_t n = std::min(a.size() - pos_a, b.size() - pos_b);
+            match  = a.compare(pos_a, n, b, pos_b, n) == 0;
+            pos_a += n;
+            pos_b += n;
+        } while (match && (pos_a < a.size() || pos_b < b.size()));
+
+        if (!match) {
+            break;
+        }
+
+        if (ended) {
+            // no common token boundary at the end of the cache, so the text after it needs new tokens
+            std::string text = b.substr(pos_b);
+            for (; j_cur < input.size(); ++j_cur) {
+                const std::string piece = get_match_text(vocab, input[j_cur]);
+                if (piece.empty()) {
+                    break;
+                }
+                text += piece;
+            }
+            llama_tokens tail = common_tokenize(vocab, text, /* add_special */ false, /* parse_special */ false);
+
+            // some tokenizers change the text, e.g. an added space or a cut UTF-8 character
+            std::string text_tail;
+            for (const llama_token token : tail) {
+                text_tail += get_match_text(vocab, token);
+            }
+            if (text_tail != text) {
+                break;
+            }
+            res.tail = std::move(tail);
+        }
+
+        i = i_cur;
+        j = j_cur;
+    }
+
+    res.n_cached = i;
+    res.n_input  = j;
+
+    return res;
+}
+
+server_tokens server_apply_text_match(const server_text_match & match, const server_tokens & cached, const server_tokens & input) {
+    server_tokens res(llama_tokens(), input.has_mtmd);
+
+    size_t j = 0;
+    // the media chunks always come from the input, the cache only has placeholders without the data
+    const auto push_media = [&]() {
+        const auto * chunk = input.find_chunk(j).get();
+        const size_t n = mtmd_input_chunk_get_n_tokens(chunk);
+        res.push_back(chunk);
+        j += n;
+        return n;
+    };
+
+    for (size_t i = 0; i < match.n_cached;) {
+        if (cached[i] == LLAMA_TOKEN_NULL) {
+            while (input[j] != LLAMA_TOKEN_NULL) {
+                j++;
+            }
+            i += push_media();
+        } else {
+            res.push_back(cached[i++]);
+        }
+    }
+    res.insert(match.tail);
+    for (j = match.n_input; j < input.size();) {
+        if (input[j] == LLAMA_TOKEN_NULL) {
+            push_media();
+        } else {
+            res.push_back(input[j++]);
+        }
+    }
+
+    return res;
+}
+
 common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_delimiters & delims) const {
     std::map<size_t, size_t> skips;
     for (const auto & it : map_idx_to_media) {

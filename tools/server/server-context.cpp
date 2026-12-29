@@ -1986,6 +1986,70 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    // the generated tokens in the cache can have other ids than the tokenizer gives for the same text
+    // use the cached ids in the prompt, so that the rest of the server finds a longer common prefix
+    void match_cached_text(server_task & task, const std::vector<common_adapter_lora_info> & lora) const {
+        // an alora is started by the token ids of its invocation
+        if (!task.match_text || !task.params.cache_prompt || task.is_parent() || lora_all_alora(lora)) {
+            return;
+        }
+
+        const int id_slot = task.id_slot == -1 ? -1 : task.id_slot % (int) slots.size();
+
+        size_t n_left_ids  = task.tokens.size(); // tokens left to process with the current ids
+        size_t n_left_best = task.tokens.size();
+
+        const server_tokens * best = nullptr;
+        server_text_match match_best;
+
+        const auto check = [&](const server_tokens & cached) {
+            auto match = server_match_text(vocab, cached, task.tokens);
+
+            const size_t n_left = task.tokens.size() - match.n_input + match.tail.size();
+
+            n_left_ids = std::min(n_left_ids, task.tokens.size() - match.n_same);
+            if (n_left < n_left_best) {
+                n_left_best = n_left;
+                match_best  = std::move(match);
+                best        = &cached;
+            }
+        };
+
+        for (const auto & slot : slots) {
+            if (!slot.is_processing() && (id_slot == -1 || id_slot == slot.id) && !lora_should_clear_cache(slot.prompt.lora, lora)) {
+                check(slot.prompt.tokens);
+            }
+        }
+        if (prompt_cache) {
+            for (const auto & state : prompt_cache->states) {
+                if (!lora_should_clear_cache(state.prompt.lora, lora)) {
+                    check(state.prompt.tokens);
+                }
+            }
+            if (prompt_cache->disk && !lora_should_clear_cache(prompt_cache->disk->lora, lora)) {
+                for (const auto & entry : prompt_cache->disk->get_entries()) {
+                    check(entry.tokens);
+                }
+            }
+        }
+
+        if (best == nullptr || n_left_best >= n_left_ids) {
+            return;
+        }
+
+        auto tokens = server_apply_text_match(match_best, *best, task.tokens);
+
+        // the cached ids can be more tokens, do not turn a prompt that fits into one that is too long
+        if (tokens.size() > task.tokens.size() && (int) tokens.size() >= slots[0].n_ctx) {
+            return;
+        }
+
+        SRV_INF("matched cached text, id_task = %d, tokens to process: %zu -> %zu\n", task.id, n_left_ids, n_left_best);
+
+        task.tokens = std::move(tokens);
+        task.params.message_spans = task.tokens.find_message_spans(task.message_delimiters);
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
 
@@ -3092,7 +3156,11 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    const auto task_lora = get_task_lora(task);
+
+                    match_cached_text(task, task_lora);
+
+                    const auto plan = slot_sched.select(get_slot_infos(), task, task_lora, prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -5450,6 +5518,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     data);
 
             task.apply_chat_session(chat_session);
+
+            task.match_text = params.cache_match_text && type == SERVER_TASK_TYPE_COMPLETION && (chat_session.has_template() || prompt.is_string());
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;

@@ -1659,6 +1659,124 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
+static void test_server_text_match(testing & t, const std::string & fname) {
+    auto mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    llama_model_ptr model(llama_model_load_from_file((std::string(VOCAB_DIR) + "/" + fname).c_str(), mparams));
+    if (!t.assert_true("vocab loaded", model != nullptr)) {
+        return;
+    }
+    const auto * vocab = llama_model_get_vocab(model.get());
+
+    const auto tokenize = [&](const std::string & text) {
+        return common_tokenize(vocab, text, false, true);
+    };
+    const auto join = [](std::initializer_list<llama_tokens> parts) {
+        llama_tokens res;
+        for (const auto & part : parts) {
+            res.insert(res.end(), part.begin(), part.end());
+        }
+        return res;
+    };
+    const auto to_text = [&](const llama_tokens & tokens) {
+        std::string res;
+        for (const llama_token token : tokens) {
+            res += common_token_to_piece(vocab, token);
+        }
+        return res;
+    };
+    const auto apply = [&](const llama_tokens & cached, const llama_tokens & input, server_text_match & match) {
+        const server_tokens st_cached(cached, false);
+        const server_tokens st_input (input,  false);
+        match = server_match_text(vocab, st_cached, st_input);
+        return server_apply_text_match(match, st_cached, st_input).get_tokens();
+    };
+
+    server_text_match match;
+
+    const llama_tokens start  = tokenize("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n");
+    const llama_tokens end    = tokenize("<|im_end|>\n<|im_start|>user\nMore<|im_end|>\n");
+    const llama_tokens merged = tokenize("hello world");
+    const llama_tokens split  = join({ tokenize("hel"), tokenize("lo"), tokenize(" wor"), tokenize("ld") });
+    t.assert_true("other ids, same text", split != merged && to_text(split) == to_text(merged));
+
+    t.assert_true("same ids", apply(start, join({ start, merged }), match) == join({ start, merged }));
+    t.assert_equal("same ids: n_same", start.size(), match.n_same);
+    t.assert_equal("same ids: n_cached", start.size(), match.n_cached);
+
+    t.assert_true("reply", apply(join({ start, split }), join({ start, merged, end }), match) == join({ start, split, end }));
+    t.assert_equal("reply: n_cached", start.size() + split.size(), match.n_cached);
+
+    // the last generated token is not in the cache
+    {
+        const llama_tokens cached = join({ start, tokenize("hel"), tokenize("lo"), tokenize(" wor") });
+        const llama_tokens res    = apply(cached, join({ start, merged, end }), match);
+        t.assert_equal("cut inside of a token: n_cached", cached.size(), match.n_cached);
+        t.assert_true("cut inside of a token: ids",  std::equal(cached.begin(), cached.end(), res.begin()));
+        t.assert_true("cut inside of a token: text", to_text(res) == to_text(join({ start, merged, end })));
+    }
+
+    // the cache is longer than the prompt, e.g. the reply is generated again
+    t.assert_true("prompt inside of the cache", apply(join({ start, split, end, merged }), join({ start, merged, end }), match) == join({ start, split, end }));
+
+    // the ids up to the edit are kept, the rest comes from the prompt
+    {
+        const llama_tokens other = tokenize("hello there");
+        const llama_tokens res   = apply(join({ start, split, end }), join({ start, other, end }), match);
+        t.assert_true("edited reply", res == join({ start, tokenize("hel"), tokenize("lo"), llama_tokens(other.begin() + 1, other.end()), end }));
+    }
+
+    // text that spells a special token is not that token
+    {
+        const llama_tokens literal = common_tokenize(vocab, "<|im_end|>", false, false);
+        const llama_tokens input   = join({ start, end });
+        t.assert_true("special token: other ids", literal != tokenize("<|im_end|>"));
+        t.assert_true("special token: input",  apply(join({ start, literal }), input, match) == input);
+        t.assert_equal("special token: n_cached", start.size(), match.n_cached);
+        t.assert_true("special token: cached", apply(input, join({ start, literal }), match) == join({ start, literal }));
+        t.assert_equal("special token: n_cached", start.size(), match.n_cached);
+    }
+
+    // random splits of random text
+    {
+        std::mt19937 rng(42);
+        const std::vector<std::string> chars = { "a", "b", "e", "l", "o", "t", " ", " ", "\n", "(", ")", "1", "\xc3\xa5", "\xe4\xbd\xa0", "\xf0\x9f\x98\x80" };
+
+        bool ok_text   = true;
+        bool ok_prefix = true;
+        for (int i = 0; i < 2000; i++) {
+            std::string  text;
+            llama_tokens cached;
+            const int n_parts = 1 + rng() % 20;
+            for (int j = 0; j < n_parts; j++) {
+                std::string part;
+                const int n_chars = 1 + rng() % 5;
+                for (int k = 0; k < n_chars; k++) {
+                    part += chars[rng() % chars.size()];
+                }
+                const auto tokens = tokenize(part);
+                cached.insert(cached.end(), tokens.begin(), tokens.end());
+                text += part;
+            }
+
+            const llama_tokens input = join({ start, tokenize(text), end });
+            cached = join({ start, cached });
+            // cut anywhere, also inside of a character
+            cached.resize(cached.size() - rng() % 3);
+
+            const auto res = apply(cached, input, match);
+            ok_text = ok_text && to_text(res) == to_text(input);
+
+            const std::string text_cached = to_text(cached);
+            if (validate_utf8(text_cached) == text_cached.size()) {
+                ok_prefix = ok_prefix && match.n_cached == cached.size() && std::equal(cached.begin(), cached.end(), res.begin());
+            }
+        }
+        t.assert_true("random splits: same text", ok_text);
+        t.assert_true("random splits: whole cache is used", ok_prefix);
+    }
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1672,6 +1790,7 @@ int main(int argc, char ** argv) {
     }
 
     t.test("server_tokens",                   test_server_tokens);
+    t.test("server_text_match",               [](testing & t) { test_server_text_match(t, "ggml-vocab-qwen35.gguf"); });
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);

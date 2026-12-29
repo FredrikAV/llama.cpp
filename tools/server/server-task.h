@@ -191,6 +191,10 @@ struct server_task {
     task_params   params;
     server_tokens tokens;
 
+    // the prompt was given as text, so its tokens can be replaced by cached ones with the same text
+    bool match_text = false;
+    common_chat_msg_delimiters message_delimiters;
+
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;
@@ -321,7 +325,8 @@ struct server_task {
         session.apply_sampling(params.sampling);
         params.chat_format = session.format();
         params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
-        params.message_spans = tokens.find_message_spans(session.message_delimiters());
+        message_delimiters   = session.message_delimiters();
+        params.message_spans = tokens.find_message_spans(message_delimiters);
     }
 
     void add_child(int id_parent, int id_child) {
