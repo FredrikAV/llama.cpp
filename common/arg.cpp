@@ -1704,6 +1704,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"-cgs", "--checkpoint-gen-step"}, "N",
+        string_format("create a context checkpoint every N generated tokens, the last two of a reply are kept until the next request (default: %d, 0 = disabled)\n"
+            "with a hybrid or SWA model, a reply that is cut or changed near its end is then not processed again from its start", params.checkpoint_gen_step),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("checkpoint-gen-step must be non-negative");
+            }
+            params.checkpoint_gen_step = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_GEN_STEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),

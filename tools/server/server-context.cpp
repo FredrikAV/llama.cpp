@@ -2849,7 +2849,7 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool is_gen = false) {
         const int id_task = slot.task->id;
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
@@ -2907,6 +2907,7 @@ private:
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
+        cur.is_gen  = is_gen;
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
@@ -2921,9 +2922,46 @@ private:
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
         SLT_TRC(slot,
-                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, is_gen = %d)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
-                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024, cur.is_gen);
+    }
+
+    // must be called before the sampled token is added to the batch
+    void create_checkpoint_gen(server_slot & slot) {
+        if (params_base.checkpoint_gen_step <= 0 || params_base.n_ctx_checkpoints <= 0) {
+            return;
+        }
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() || slot.task->is_stateless() || slot.audio_stream) {
+            return;
+        }
+        // a context that can remove any tokens does not need checkpoints
+        if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_swa == 0) {
+            return;
+        }
+
+        auto & checkpoints = slot.prompt.checkpoints;
+
+        int64_t n_last = slot.truncated ? 0 : slot.task->n_tokens();
+        if (!checkpoints.empty()) {
+            n_last = std::max(n_last, checkpoints.back()->n_tokens);
+        }
+        if (slot.prompt.n_tokens() < n_last + params_base.checkpoint_gen_step) {
+            return;
+        }
+
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+        if (pos_min < 0) {
+            return;
+        }
+
+        // keep the previous one: the next prompt can differ just before the newest one
+        auto it_last = std::find_if(checkpoints.rbegin(), checkpoints.rend(), [](const auto & ckpt) { return ckpt->is_gen; });
+        const auto ckpt_last = it_last == checkpoints.rend() ? nullptr : *it_last;
+        checkpoints.remove_if([&](const auto & ckpt) { return ckpt->is_gen && ckpt != ckpt_last; });
+
+        create_checkpoint(slot, 0, pos_min, pos_max, /* is_gen */ true);
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
@@ -4011,6 +4049,11 @@ private:
 
             generating.push_back(&slot);
 
+            // a partly accepted draft is evaluated again, wait for the end of it
+            if (slot.spec_draft.empty()) {
+                create_checkpoint_gen(slot);
+            }
+
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
@@ -4442,6 +4485,9 @@ private:
                                         ++it;
                                     }
                                 }
+
+                                // the new prompt makes its own checkpoints after the reply
+                                slot.prompt.checkpoints.remove_if([](const auto & ckpt) { return ckpt->is_gen; });
                             }
                         }
 
