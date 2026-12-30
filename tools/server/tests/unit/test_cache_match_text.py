@@ -81,6 +81,29 @@ def test_reply_is_reused(enabled):
                 break
 
 
+# the cache ends inside of a token of the new prompt: both ways leave the same number of tokens, but only the text match keeps the state
+@pytest.mark.parametrize("cache_ram", [0, 100])
+def test_token_split_at_cache_end(cache_ram):
+    server.cache_ram = cache_ram
+    server.start()
+
+    head = "<|im_start|>user\nTell me a story<|im_end|>\n<|im_start|>assistant\nThe robot wanted to see the"
+    word = " ocean"
+    ids = tokenize(head) + tokenize(word[:2])
+    assert len(tokenize(word)) == 1
+    assert tokenize(head + word) == tokenize(head) + tokenize(word)
+
+    def completion(prompt):
+        res = server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": 1})
+        assert res.status_code == 200
+        return res.body["timings"]
+
+    completion(ids)
+    if cache_ram:
+        completion("An unrelated question about something else entirely, to take over the slot " * 4)
+    assert completion(head + word + "<|im_end|>\n<|im_start|>user\nAnd then?<|im_end|>\n")["cache_n"] == len(ids)
+
+
 def test_edited_reply_is_not_reused():
     server.start()
     res, text = chat_reply(MESSAGES)

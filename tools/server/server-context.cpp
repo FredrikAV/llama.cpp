@@ -1999,15 +1999,31 @@ private:
         size_t n_left_ids  = task.tokens.size(); // tokens left to process with the current ids
         size_t n_left_best = task.tokens.size();
 
+        const bool can_seq_rm = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa_reuse == 0;
+
+        // tokens left to process after a common prefix, a state that cannot be cut there goes back to a checkpoint
+        const auto get_n_left = [&](const server_prompt & prompt, size_t n_prefix, size_t n_tokens, llama_pos pos_min) {
+            const size_t n_past = n_prefix == 0 ? 0 : prompt.get_reuse(n_prefix, n_prefix < n_tokens, n_swa_reuse, pos_min).n_past;
+            return n_tokens - n_past;
+        };
+
         const server_tokens * best = nullptr;
         server_text_match match_best;
 
-        const auto check = [&](const server_tokens & cached) {
+        // prompt: nullptr if the checkpoints are not known
+        const auto check = [&](const server_tokens & cached, const server_prompt * prompt, llama_pos pos_min) {
             auto match = server_match_text(vocab, cached, task.tokens);
 
-            const size_t n_left = task.tokens.size() - match.n_input + match.tail.size();
+            const size_t n_tokens = match.n_cached + match.tail.size() + task.tokens.size() - match.n_input;
 
-            n_left_ids = std::min(n_left_ids, task.tokens.size() - match.n_same);
+            size_t n_left     = n_tokens - match.n_cached;
+            size_t n_left_cur = task.tokens.size() - match.n_same;
+            if (prompt) {
+                n_left     = get_n_left(*prompt, match.n_cached, n_tokens,           pos_min);
+                n_left_cur = get_n_left(*prompt, match.n_same,   task.tokens.size(), pos_min);
+            }
+
+            n_left_ids = std::min(n_left_ids, n_left_cur);
             if (n_left < n_left_best) {
                 n_left_best = n_left;
                 match_best  = std::move(match);
@@ -2017,18 +2033,20 @@ private:
 
         for (const auto & slot : slots) {
             if (!slot.is_processing() && (id_slot == -1 || id_slot == slot.id) && !lora_should_clear_cache(slot.prompt.lora, lora)) {
-                check(slot.prompt.tokens);
+                check(slot.prompt.tokens, &slot.prompt, llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id));
             }
         }
         if (prompt_cache) {
             for (const auto & state : prompt_cache->states) {
                 if (!lora_should_clear_cache(state.prompt.lora, lora)) {
-                    check(state.prompt.tokens);
+                    // the saved state has no position range, a recurrent one holds the last position only
+                    const llama_pos pos_min = can_seq_rm ? 0 : std::max(0, state.prompt.tokens.pos_next() - std::max(1, n_swa_reuse));
+                    check(state.prompt.tokens, &state.prompt, pos_min);
                 }
             }
             if (prompt_cache->disk && !lora_should_clear_cache(prompt_cache->disk->lora, lora)) {
                 for (const auto & entry : prompt_cache->disk->get_entries()) {
-                    check(entry.tokens);
+                    check(entry.tokens, nullptr, 0);
                 }
             }
         }
