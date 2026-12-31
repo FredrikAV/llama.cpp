@@ -14,12 +14,15 @@ log=$folder/build_v10s_cache_match_gen_4090.log
 fork=https://github.com/FredrikAV/llama.cpp
 branch=claude/v10s-cache-match-text
 base=786dc78b83bb66d69dc927458763d3e20db746c8 # PR 33774, samma som build_v10s_4090.sh
-fix=dd3b5c0fcad4891d0b460692a24ef8cf8e6cc6df # --checkpoint-gen-step
-if [[ ! -e $folder ]]; then
+fix=576f05b213c4313e6fab60335a6a101d70f108a0 # --checkpoint-gen-max
+fetch() {
     git -C "$root" fetch --no-tags "$fork" "refs/heads/$branch"
     sha=$(git -C "$root" rev-parse --verify 'FETCH_HEAD^{commit}')
     git -C "$root" merge-base --is-ancestor "$base" "$sha" || fail "Grenen bygger inte på $base."
     git -C "$root" merge-base --is-ancestor "$fix" "$sha" || fail "Grenen saknar $fix."
+}
+if [[ ! -e $folder ]]; then
+    fetch
     git -C "$root" worktree add --detach "$folder" "$sha"
     echo "$sha" > "$folder/.v10s-commit"
 fi
@@ -27,6 +30,18 @@ fi
 sha=$(cat "$folder/.v10s-commit")
 [[ $(git -C "$folder" rev-parse HEAD) == "$sha" ]] || fail "Ändrad PR-commit."
 git -C "$folder" diff --quiet HEAD -- || fail "Ändrade spårade filer i PR-katalogen."
+for exe in /proc/[0-9]*/exe; do
+    [[ $(readlink "$exe" 2>/dev/null || true) != "$folder/build/bin/llama-server"* ]] || fail "Stoppa servern som körs från $folder först."
+done
+# Finns nya commits på grenen flyttas katalogen till dem och binären byggs om.
+have=$sha
+fetch
+if [[ $sha != "$have" ]]; then
+    git -C "$root" merge-base --is-ancestor "$have" "$sha" || fail "Grenen bygger inte vidare på $have."
+    git -C "$folder" checkout --quiet --detach "$sha"
+    echo "$sha" > "$folder/.v10s-commit"
+    echo "Uppdaterad $have till $sha"
+fi
 cd "$folder"
 exec > >(tee "$log") 2>&1
 echo "Gren $branch $sha"
@@ -53,7 +68,7 @@ if grep -q 'not found' ../v10s-cache-match-gen-ldd.txt; then fail "Bibliotek sak
 awk -v dir="$PWD/" '$1 ~ /^lib(ggml|llama|mtmd)/ && $2=="=>" && index($3,dir)!=1 {print "Fel bibliotek",$0; err=1} END{exit err}' ../v10s-cache-match-gen-ldd.txt
 ./llama-server --version
 ./llama-server --help > ../v10s-cache-match-gen-help.txt 2>&1
-for flag in --checkpoint-gen-step --cache-match-text --kv-offload-sparse --cache-type-idx --moe-cache-mib --moe-cache-cpu-share --load-mode --lazy-mode; do
+for flag in --checkpoint-gen-max --checkpoint-gen-step --cache-match-text --kv-offload-sparse --cache-type-idx --moe-cache-mib --moe-cache-cpu-share --load-mode --lazy-mode; do
     grep -F -- "$flag" ../v10s-cache-match-gen-help.txt || fail "Saknar $flag"
 done
 sha256sum "$old" ./llama-server
