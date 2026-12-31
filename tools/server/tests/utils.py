@@ -147,6 +147,7 @@ class ServerProcess:
     checkpoint_gen_step: int | None = None
     checkpoint_gen_max: int | None = None
     n_ctx_checkpoints: int | None = None
+    checkpoint_min_step: int | None = None
     cache_disk: str | None = None
     cache_disk_max_size: int | None = None
     cache_disk_min_tokens: int | None = None
@@ -361,6 +362,8 @@ class ServerProcess:
             server_args.extend(["--checkpoint-gen-max", self.checkpoint_gen_max])
         if self.n_ctx_checkpoints is not None:
             server_args.extend(["--ctx-checkpoints", self.n_ctx_checkpoints])
+        if self.checkpoint_min_step is not None:
+            server_args.extend(["--checkpoint-min-step", self.checkpoint_min_step])
         if self.cache_disk is not None:
             server_args.extend(["--cache-disk", self.cache_disk])
         if self.cache_disk_max_size is not None:
