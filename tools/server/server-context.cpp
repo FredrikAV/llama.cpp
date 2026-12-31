@@ -26,6 +26,7 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -2927,6 +2928,40 @@ private:
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024, cur.is_gen);
     }
 
+    // make room for a new checkpoint of the reply
+    void thin_checkpoints_gen(server_slot & slot) {
+        auto & checkpoints = slot.prompt.checkpoints;
+
+        const int n_gen    = std::count_if(checkpoints.begin(), checkpoints.end(), [](const auto & ckpt) { return ckpt->is_gen; });
+        const int n_prompt = (int) checkpoints.size() - n_gen;
+
+        // more than two must not push out the checkpoints of the prompt
+        const int n_max = std::min(params_base.checkpoint_gen_max, std::max(2, params_base.n_ctx_checkpoints - n_prompt));
+
+        for (int n = n_gen; n >= n_max; --n) {
+            // remove the one that leaves the smallest gap relative to the distance from the current position
+            // the newest one is the last choice: the next prompt can differ just before the new checkpoint
+            auto   it_best    = checkpoints.end();
+            double ratio_best = 0.0;
+
+            int64_t n_prev = 0;
+            for (auto it = checkpoints.begin(); it != checkpoints.end(); ++it) {
+                if ((*it)->is_gen) {
+                    const auto next = std::next(it);
+                    const double ratio = next == checkpoints.end() ? INFINITY :
+                        double((*next)->n_tokens - n_prev) / std::max<int64_t>(1, slot.prompt.n_tokens() - (*next)->n_tokens);
+                    if (it_best == checkpoints.end() || ratio < ratio_best) {
+                        it_best    = it;
+                        ratio_best = ratio;
+                    }
+                }
+                n_prev = (*it)->n_tokens;
+            }
+
+            checkpoints.erase(it_best);
+        }
+    }
+
     // must be called before the sampled token is added to the batch
     void create_checkpoint_gen(server_slot & slot) {
         if (params_base.checkpoint_gen_step <= 0 || params_base.n_ctx_checkpoints <= 0) {
@@ -2956,10 +2991,7 @@ private:
             return;
         }
 
-        // keep the previous one: the next prompt can differ just before the newest one
-        auto it_last = std::find_if(checkpoints.rbegin(), checkpoints.rend(), [](const auto & ckpt) { return ckpt->is_gen; });
-        const auto ckpt_last = it_last == checkpoints.rend() ? nullptr : *it_last;
-        checkpoints.remove_if([&](const auto & ckpt) { return ckpt->is_gen && ckpt != ckpt_last; });
+        thin_checkpoints_gen(slot);
 
         create_checkpoint(slot, 0, pos_min, pos_max, /* is_gen */ true);
     }

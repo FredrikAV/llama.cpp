@@ -30,6 +30,10 @@ def generate():
     return prompt, res["tokens"]
 
 
+def top(body):
+    return {p["id"]: p["logprob"] for p in body["completion_probabilities"][0]["top_logprobs"]}
+
+
 # another token than the one at the cut
 def change(tokens, n_cut):
     return tokens[:n_cut] + [tokens[n_cut] + 1, *tokens[:8]]
@@ -47,9 +51,6 @@ def test_cut_reply(n_removed):
     # the restored state must give the same logits as full processing
     expected = completion(change(tokens, n_cut), n_probs=5, cache_prompt=False)
     assert expected["timings"]["cache_n"] == 0
-
-    def top(body):
-        return {p["id"]: p["logprob"] for p in body["completion_probabilities"][0]["top_logprobs"]}
     assert top(actual).keys() == top(expected).keys()
     for token, logprob in top(expected).items():
         assert top(actual)[token] == pytest.approx(logprob, abs=0.05)
@@ -69,6 +70,32 @@ def test_change_at_reply_start():
     prompt, reply = generate()
     tokens = prompt + reply
     assert completion(change(tokens, len(prompt) + STEP * 2))["timings"]["cache_n"] < len(prompt)
+
+
+# with more than two, a change far before the end keeps a part of the reply
+@pytest.mark.parametrize("n_removed", [2, 20, 35, 50, 65, 80])
+def test_change_in_middle(n_removed):
+    server.checkpoint_gen_max = 5
+    server.start()
+    prompt, reply = generate()
+    tokens = prompt + reply
+    n_cut = len(tokens) - n_removed
+    actual = completion(change(tokens, n_cut), n_probs=5)
+    assert n_cut - STEP * 2 <= actual["timings"]["cache_n"] <= n_cut
+
+    expected = completion(change(tokens, n_cut), n_probs=5, cache_prompt=False)
+    assert top(actual).keys() == top(expected).keys()
+    for token, logprob in top(expected).items():
+        assert top(actual)[token] == pytest.approx(logprob, abs=0.05)
+
+
+# the checkpoints of the reply must not push out the one of the prompt
+def test_max_keeps_prompt_checkpoint():
+    server.checkpoint_gen_max = 100
+    server.n_ctx_checkpoints = 5
+    server.start()
+    prompt, _ = generate()
+    assert completion(prompt)["timings"]["cache_n"] >= len(prompt) - 5
 
 
 # the checkpoints follow the state to the RAM cache

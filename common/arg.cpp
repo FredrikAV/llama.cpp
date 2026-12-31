@@ -1705,7 +1705,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-cgs", "--checkpoint-gen-step"}, "N",
-        string_format("create a context checkpoint every N generated tokens, the last two of a reply are kept until the next request (default: %d, 0 = disabled)\n"
+        string_format("create a context checkpoint every N generated tokens, kept until the next request, see --checkpoint-gen-max (default: %d, 0 = disabled)\n"
             "with a hybrid or SWA model, a reply that is cut or changed near its end is then not processed again from its start", params.checkpoint_gen_step),
         [](common_params & params, int value) {
             if (value < 0) {
@@ -1714,6 +1714,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.checkpoint_gen_step = value;
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_GEN_STEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"-cgm", "--checkpoint-gen-max"}, "N",
+        string_format("max number of context checkpoints to keep of a reply, with --checkpoint-gen-step (default: %d)\n"
+            "above 2, the older ones are kept at increasing distances, for changes far before the end of a long reply\n"
+            "the checkpoints also count toward --ctx-checkpoints", params.checkpoint_gen_max),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("checkpoint-gen-max must be at least 1");
+            }
+            params.checkpoint_gen_max = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_GEN_MAX").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
