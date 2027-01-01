@@ -98,6 +98,23 @@ def test_max_keeps_prompt_checkpoint():
     assert completion(prompt)["timings"]["cache_n"] >= len(prompt) - 5
 
 
+# a long reply after a prompt that grew in small steps must not remove the older checkpoints of the prompt
+def test_reply_keeps_older_prompt_checkpoints():
+    server.checkpoint_gen_max = 5
+    server.checkpoint_min_step = 100
+    server.start()
+    tokens = [1000 + i for i in range(400)]
+    for n in range(40, len(tokens) + 1, 40):
+        completion(tokens[:n])
+    reply = completion(tokens, n_predict=250, ignore_eos=True)["tokens"]
+    assert len(reply) == 250
+
+    # at most min-step plus one request before the cut, the last tokens of a prompt are not in its checkpoint
+    n_cut = 260
+    res = completion(change(tokens + reply, n_cut))
+    assert n_cut - 100 - 40 - 4 <= res["timings"]["cache_n"] <= n_cut
+
+
 # the checkpoints follow the state to the RAM cache
 def test_cut_reply_from_ram_cache():
     server.cache_ram = 100
